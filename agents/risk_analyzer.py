@@ -32,8 +32,8 @@ class RiskAnalyzer:
             risk_score += self.risk_rules["multiple_transactions_short_period"]["score"]
             print(f"Risk rule triggered: Multiple transactions in a short period")
 
-        # Rule: Unusual country
-        if transaction["merchant_details"]["country"] not in self.risk_rules["unusual_country"]["banned_countries"]:
+        # Rule: Unusual country (flag only countries on the list)
+        if transaction["merchant_details"]["country"] in self.risk_rules["unusual_country"]["banned_countries"]:
             risk_score += self.risk_rules["unusual_country"]["score"]
             print(f"Risk rule triggered: Unusual country ({transaction['merchant_details']['country']})")
 
@@ -48,17 +48,27 @@ class RiskAnalyzer:
             self.transaction_history[cardholder] = []
         self.transaction_history[cardholder].append(transaction)
 
+    @staticmethod
+    def _as_datetime(value):
+        """Timestamps arrive as ISO strings from JSON; compare them as aware datetimes."""
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value
+
     def _check_multiple_transactions(self, transaction):
         """
         Checks if a cardholder has made multiple transactions within a short period.
         """
         cardholder = transaction["cardholder_details"]["name"]
-        now = transaction["timestamp"]
+        now = self._as_datetime(transaction["timestamp"])
         period = self.risk_rules["multiple_transactions_short_period"]["period"]
         count = self.risk_rules["multiple_transactions_short_period"]["count"]
 
         recent_transactions = [
-            t for t in self.transaction_history[cardholder] if now - t['timestamp'] <= period
+            t for t in self.transaction_history[cardholder]
+            if timedelta(0) <= now - self._as_datetime(t['timestamp']) <= period
         ]
         return len(recent_transactions) >= count
 

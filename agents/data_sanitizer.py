@@ -15,11 +15,15 @@ class DataSanitizer:
         self.ollama_client = ollama_client
         self.violation_log_file = violation_log_file
 
-        # Regex to find potential PANs (13-19 digits, with optional spaces or dashes)
-        self.pan_regex = re.compile(r'\b(?:\d[ -]*?){13,19}\b')
+        # Regex to find potential PANs (12-19 digits, with optional spaces or dashes).
+        # 12 covers short Maestro numbers; candidates are confirmed with a Luhn check.
+        # The look-arounds stop it matching digit-only chunks inside UUIDs and IDs.
+        self.pan_regex = re.compile(r'(?<![\w-])\d(?:[ -]?\d){11,18}(?![\w-])')
         self.card_patterns = {
-            "Visa": re.compile(r'^4\d{12}(?:\d{3})?$'),
-            "Mastercard": re.compile(r'^5[1-5]\d{14}$'),
+            "Visa": re.compile(r'^4\d{12}(?:\d{3}|\d{6})?$'),
+            "Mastercard": re.compile(r'^(?:5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)\d{12}$'),
+            "Diners": re.compile(r'^3(?:0[0-5]|[68]\d)\d{11}$'),
+            "Maestro": re.compile(r'^(?:5[06-8]|6\d)\d{10,17}$'),
             "Amex": re.compile(r'^3[47]\d{13}$'),
             "Discover": re.compile(r'^6(?:011|5\d{2})\d{12}$'),
             "JCB": re.compile(r'^(?:2131|1800|35\d{3})\d{11}$'),
@@ -30,7 +34,7 @@ class DataSanitizer:
         Masks a PAN, keeping the first 6 and last 4 digits.
         """
         pan_digits = "".join(filter(str.isdigit, pan))
-        if 13 <= len(pan_digits) <= 19:
+        if 12 <= len(pan_digits) <= 19:
             return f"{pan_digits[:6]}{'*' * (len(pan_digits) - 10)}{pan_digits[-4:]}"
         return pan
 
@@ -43,6 +47,19 @@ class DataSanitizer:
             if pattern.match(pan_digits):
                 return card_type
         return "Unknown"
+
+    @staticmethod
+    def luhn_valid(digits):
+        """Luhn checksum: true for real card numbers, false for most random digit runs."""
+        total = 0
+        for i, ch in enumerate(reversed(digits)):
+            d = int(ch)
+            if i % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        return total % 10 == 0
 
     def create_audit_hash(self, pan):
         """
@@ -75,11 +92,13 @@ class DataSanitizer:
         
         for pan in pans_found:
             cleaned_pan = "".join(filter(str.isdigit, pan))
-            if not (13 <= len(cleaned_pan) <= 19):
+            if not (12 <= len(cleaned_pan) <= 19):
                 continue
 
+            # Mask anything that passes Luhn, even an unrecognised brand: leaking a
+            # real PAN is worse than masking a stray number.
             card_type = self.get_card_type(cleaned_pan)
-            if card_type == "Unknown":
+            if card_type == "Unknown" and not self.luhn_valid(cleaned_pan):
                 continue
 
             masked_pan = self.mask_pan(cleaned_pan)

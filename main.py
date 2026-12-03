@@ -11,6 +11,26 @@ from agents.risk_analyzer import RiskAnalyzer
 from agents.compliance_reporter import ComplianceReporter
 from utils.ollama_client import OllamaClient
 
+def _risk_fields(tx_log):
+    """Pull the fields the risk rules need from a raw transaction (dict or JSON string)."""
+    tx = tx_log
+    if isinstance(tx, str):
+        try:
+            tx = json.loads(tx)
+        except json.JSONDecodeError:
+            tx = {}
+    if not isinstance(tx, dict):
+        tx = {}
+    location = tx.get("location_data") or {}
+    return {
+        "timestamp": tx.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        "amount": tx.get("transaction_amount", 0) or 0,
+        "cardholder_details": {"name": tx.get("cardholder_name", "Unknown")},
+        "merchant_details": {"name": tx.get("merchant_details", "Unknown"),
+                             "country": location.get("country", "Unknown")},
+    }
+
+
 def run_pipeline(raw_transactions, output_dir='.'):
     """
     Main function to orchestrate the transaction processing pipeline.
@@ -51,11 +71,8 @@ def run_pipeline(raw_transactions, output_dir='.'):
                         "transaction_id": f"txn_{len(all_sanitized_transactions) + len(sanitized_batch) + 1}",
                         "original_log": tx_log,
                         "sanitized_log": sanitized_log,
-                        "timestamp": datetime.now(timezone.utc).isoformat(), # Store as ISO format string
-                         # Placeholder fields for risk analysis
-                        "amount": 0,
-                        "cardholder_details": {"name": "Unknown"},
-                        "merchant_details": {"name": "Unknown", "country": "Unknown"}
+                        # Carry real fields through so the rule-based fallback has data to score
+                        **_risk_fields(tx_log),
                     }
                     sanitized_batch.append(sanitized_tx)
                     print(f"  [Batch {i // BATCH_SIZE + 1}] Sanitization for transaction {idx + 1} successful.")
@@ -96,9 +113,13 @@ def run_pipeline(raw_transactions, output_dir='.'):
 
             except Exception as e:
                 print(f"  [Batch {i // BATCH_SIZE + 1}] Error during risk analysis for transaction {tx.get('transaction_id')}: {e}")
-                # Continue with basic scoring if Agent 2 fails
-                tx['risk_score'] = risk_analyzer.calculate_risk_score(tx)
-                tx['risk_reasoning'] = "Rule-based fallback due to error"
+                # Continue with basic scoring if Agent 2 fails; never let the fallback crash the run
+                try:
+                    tx['risk_score'] = risk_analyzer.calculate_risk_score(tx)
+                    tx['risk_reasoning'] = "Rule-based fallback due to error"
+                except Exception as fallback_error:
+                    tx['risk_score'] = None
+                    tx['risk_reasoning'] = f"Unscored: fallback failed ({fallback_error})"
                 analyzed_batch.append(tx)
                 print(f"  [Batch {i // BATCH_SIZE + 1}] Risk analysis for transaction {idx + 1} completed with error (Rule-based fallback).")
         print(f"--- Batch {i // BATCH_SIZE + 1} risk analysis complete. ---")

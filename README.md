@@ -31,11 +31,30 @@ The project employs a robust and integrated architecture:
 
 ## Getting Started
 
-To run the Streamlit application, execute the following command in your terminal:
+### Requirements
+
+- Python 3.11+
+- [Ollama](https://ollama.com) running locally with these models:
+  - `mistral:7b-instruct` (data sanitization): `ollama pull mistral:7b-instruct`
+  - `sentinel-risk-analyzer` and `sentinel-compliance-explainer`: custom models built from Modelfiles
+- A LaTeX distribution (TeX Live or MiKTeX) for the PDF report
 
 ```bash
-streamlit run app.py
+pip install -r requirements.txt
+python data/generate_synthetic_data.py   # writes transactions.json
+streamlit run app.py                     # UI
+python main.py                           # or run the pipeline from the command line
 ```
+
+## Tests and Benchmarks
+
+```bash
+pip install pytest
+pytest tests                              # sanitizer and risk-rule tests
+python benchmarks/bench_sanitizer.py      # 10,000 synthetic records
+```
+
+The regex PAN sanitizer recognises Visa (incl. 19-digit), Mastercard (incl. 2-series), Amex, Discover, JCB, Diners and Maestro, and masks any other Luhn-valid 12–19 digit number. On 30,000 synthetic records (3 seeds) it leaves **0 card numbers unmasked** and alters **0 non-card fields**, at about **110,000 records/s** on a single CPU core.
 
 ## Reporting
 

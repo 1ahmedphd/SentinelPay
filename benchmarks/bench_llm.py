@@ -7,6 +7,7 @@ token speed, JSON parse success and GPU memory.
 Usage:
     python benchmarks/bench_llm.py --n 50
     python benchmarks/bench_llm.py --n 50 --concurrency 4   # needs OLLAMA_NUM_PARALLEL>=4
+    python benchmarks/bench_llm.py --n 50 --structured      # schema-constrained, compact output
 """
 import argparse
 import json
@@ -54,9 +55,38 @@ def installed_models():
         return set()
 
 
-def one_call(model, messages):
+# Compact output schema: only what the pipeline actually uses downstream.
+SANITIZE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sanitized_log": {"type": "string"},
+        "violations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "violation_type": {"type": "string"},
+                    "confidence_score": {"type": "number"},
+                },
+                "required": ["violation_type", "confidence_score"],
+            },
+        },
+    },
+    "required": ["sanitized_log", "violations"],
+}
+
+STRUCTURED_SYSTEM_PROMPT = (
+    "You are a PCI-DSS compliance checker. Given a transaction log, return JSON with "
+    "'sanitized_log' (PAN masked to first 6 and last 4 digits, CVV removed, cardholder name "
+    "partially masked) and 'violations' (each with 'violation_type' such as 'Full PAN stored' "
+    "or 'CVV in log', and 'confidence_score' 0-1). No other fields, no explanation."
+)
+
+
+def one_call(model, messages, fmt=None):
     t0 = time.perf_counter()
-    r = ollama.chat(model=model, messages=messages, options={"temperature": 0.0})
+    kwargs = {"format": fmt} if fmt else {}
+    r = ollama.chat(model=model, messages=messages, options={"temperature": 0.0}, **kwargs)
     wall = time.perf_counter() - t0
     get = (lambda k: r.get(k)) if isinstance(r, dict) else (lambda k: getattr(r, k, None))
     msg = get("message")
@@ -100,15 +130,15 @@ def summarise(name, rows, wall_total):
     }
 
 
-def run_stage(name, model, make_messages, items, concurrency):
+def run_stage(name, model, make_messages, items, concurrency, fmt=None):
     # warm-up so model load time isn't counted in every record
-    one_call(model, make_messages(items[0]))
+    one_call(model, make_messages(items[0]), fmt)
     t0 = time.perf_counter()
     if concurrency == 1:
-        rows = [one_call(model, make_messages(x)) for x in items]
+        rows = [one_call(model, make_messages(x), fmt) for x in items]
     else:
         with ThreadPoolExecutor(concurrency) as pool:
-            rows = list(pool.map(lambda x: one_call(model, make_messages(x)), items))
+            rows = list(pool.map(lambda x: one_call(model, make_messages(x), fmt), items))
     res = summarise(name, rows, time.perf_counter() - t0)
     res["model"] = model
     return res
@@ -118,19 +148,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--concurrency", type=int, default=1)
-    ap.add_argument("--out", default="benchmarks/results_llm.json")
+    ap.add_argument("--structured", action="store_true",
+                    help="schema-constrained JSON output with a compact prompt")
+    ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     client = OllamaClient()
     txs = [json.dumps(t) for t in generate_transactions(args.n)]
     have = installed_models()
-    results = {"config": {"n": args.n, "concurrency": args.concurrency,
+    if args.out is None:
+        tag = ("structured" if args.structured else "baseline") + f"_c{args.concurrency}"
+        args.out = f"benchmarks/results_llm_{tag}.json"
+    results = {"config": {"n": args.n, "concurrency": args.concurrency, "structured": args.structured,
                           "python": platform.python_version(), "os": platform.platform()},
                "gpu_before": gpu_info(), "stages": []}
 
+    sys_prompt = STRUCTURED_SYSTEM_PROMPT if args.structured else client.system_prompt
     stages = [
         ("sanitize", client.sanitizer_model,
-         lambda t: [{"role": "system", "content": client.system_prompt},
+         lambda t: [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": f"Sanitize and analyze the following transaction log: {t}"}]),
         ("risk", client.risk_model,
          lambda t: [{"role": "user", "content":
@@ -143,7 +179,8 @@ def main():
             results["stages"].append({"stage": name, "model": model, "skipped": "not installed"})
             continue
         print(f"running {name} on {model} ({args.n} records, concurrency {args.concurrency})...")
-        res = run_stage(name, model, make, txs, args.concurrency)
+        fmt = SANITIZE_SCHEMA if (args.structured and name == "sanitize") else None
+        res = run_stage(name, model, make, txs, args.concurrency, fmt)
         res["gpu_after"] = gpu_info()
         results["stages"].append(res)
         print(json.dumps(res, indent=2))

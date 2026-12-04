@@ -8,6 +8,7 @@ Usage:
     python benchmarks/bench_llm.py --n 50
     python benchmarks/bench_llm.py --n 50 --concurrency 4   # needs OLLAMA_NUM_PARALLEL>=4
     python benchmarks/bench_llm.py --n 50 --structured      # schema-constrained, compact output
+    python benchmarks/bench_llm.py --n 50 --hybrid          # regex masks, LLM returns violations only
 """
 import argparse
 import json
@@ -75,6 +76,32 @@ SANITIZE_SCHEMA = {
     "required": ["sanitized_log", "violations"],
 }
 
+# Hybrid mode: the regex sanitizer does the masking, so the LLM only reports violations.
+VIOLATIONS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "violations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "violation_type": {"type": "string"},
+                    "confidence_score": {"type": "number"},
+                },
+                "required": ["violation_type", "confidence_score"],
+            },
+        },
+    },
+    "required": ["violations"],
+}
+
+HYBRID_SYSTEM_PROMPT = (
+    "You are a PCI-DSS compliance checker. List the PCI-DSS violations in the transaction log as JSON: "
+    "{\"violations\": [{\"violation_type\": ..., \"confidence_score\": 0-1}]}. "
+    "Use short types such as 'Full PAN stored' or 'CVV in log'. Return an empty list if there are none. "
+    "Do not repeat the log."
+)
+
 STRUCTURED_SYSTEM_PROMPT = (
     "You are a PCI-DSS compliance checker. Given a transaction log, return JSON with "
     "'sanitized_log' (PAN masked to first 6 and last 4 digits, CVV removed, cardholder name "
@@ -113,6 +140,26 @@ def parses_as_json(text):
         return False
 
 
+def cvv_quality(rows, truths):
+    """Precision/recall of 'CVV in log' detection against the synthetic ground truth."""
+    tp = fp = fn = 0
+    for r, has_cvv in zip(rows, truths):
+        flagged = False
+        try:
+            text = r["content"]
+            data = json.loads(text[text.find("{"):text.rfind("}") + 1])
+            flagged = any("cvv" in str(v.get("violation_type", "")).lower()
+                          for v in data.get("violations", []) if isinstance(v, dict))
+        except Exception:
+            pass
+        tp += flagged and has_cvv
+        fp += flagged and not has_cvv
+        fn += (not flagged) and has_cvv
+    return {"cvv_precision": round(tp / (tp + fp), 3) if tp + fp else None,
+            "cvv_recall": round(tp / (tp + fn), 3) if tp + fn else None,
+            "cvv_records": sum(truths)}
+
+
 def summarise(name, rows, wall_total):
     lat = sorted(r["wall_s"] for r in rows)
     pct = lambda p: lat[min(len(lat) - 1, int(p * len(lat)))]
@@ -141,6 +188,7 @@ def run_stage(name, model, make_messages, items, concurrency, fmt=None):
             rows = list(pool.map(lambda x: one_call(model, make_messages(x), fmt), items))
     res = summarise(name, rows, time.perf_counter() - t0)
     res["model"] = model
+    res["_rows"] = rows
     return res
 
 
@@ -150,24 +198,37 @@ def main():
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--structured", action="store_true",
                     help="schema-constrained JSON output with a compact prompt")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="regex sanitizer masks; LLM returns violations only")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     client = OllamaClient()
-    txs = [json.dumps(t) for t in generate_transactions(args.n)]
+    import random
+    from faker import Faker
+    random.seed(0)
+    Faker.seed(0)
+    raw = generate_transactions(args.n)
+    txs = [json.dumps(t) for t in raw]
+    truths = [("cvv" in t) for t in raw]
     have = installed_models()
     if args.out is None:
-        tag = ("structured" if args.structured else "baseline") + f"_c{args.concurrency}"
+        mode = "hybrid" if args.hybrid else ("structured" if args.structured else "baseline")
+        tag = mode + f"_c{args.concurrency}"
         args.out = f"benchmarks/results_llm_{tag}.json"
-    results = {"config": {"n": args.n, "concurrency": args.concurrency, "structured": args.structured,
+    results = {"config": {"n": args.n, "concurrency": args.concurrency, "structured": args.structured, "hybrid": args.hybrid,
                           "python": platform.python_version(), "os": platform.platform()},
                "gpu_before": gpu_info(), "stages": []}
 
-    sys_prompt = STRUCTURED_SYSTEM_PROMPT if args.structured else client.system_prompt
+    if args.hybrid:
+        sys_prompt, user_prefix = HYBRID_SYSTEM_PROMPT, "Transaction log: "
+    else:
+        sys_prompt = STRUCTURED_SYSTEM_PROMPT if args.structured else client.system_prompt
+        user_prefix = "Sanitize and analyze the following transaction log: "
     stages = [
         ("sanitize", client.sanitizer_model,
          lambda t: [{"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": f"Sanitize and analyze the following transaction log: {t}"}]),
+                    {"role": "user", "content": f"{user_prefix}{t}"}]),
         ("risk", client.risk_model,
          lambda t: [{"role": "user", "content":
                      f"Analyze the following transaction and provide a risk assessment in JSON format.\n\n"
@@ -179,8 +240,24 @@ def main():
             results["stages"].append({"stage": name, "model": model, "skipped": "not installed"})
             continue
         print(f"running {name} on {model} ({args.n} records, concurrency {args.concurrency})...")
-        fmt = SANITIZE_SCHEMA if (args.structured and name == "sanitize") else None
+        fmt = None
+        if name == "sanitize":
+            fmt = VIOLATIONS_SCHEMA if args.hybrid else (SANITIZE_SCHEMA if args.structured else None)
         res = run_stage(name, model, make, txs, args.concurrency, fmt)
+        if name == "sanitize":
+            res.update(cvv_quality(res.pop("_rows"), truths))
+            if args.hybrid:
+                # the masking itself is done by the regex sanitizer; include its cost
+                import io, contextlib
+                from agents.data_sanitizer import DataSanitizer
+                ds = DataSanitizer(mode="regex")
+                t0 = time.perf_counter()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    for t in txs:
+                        ds.sanitize_transaction(t)
+                res["regex_mask_total_s"] = round(time.perf_counter() - t0, 4)
+        else:
+            res.pop("_rows", None)
         res["gpu_after"] = gpu_info()
         results["stages"].append(res)
         print(json.dumps(res, indent=2))

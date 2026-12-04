@@ -56,6 +56,28 @@ python benchmarks/bench_sanitizer.py      # 10,000 synthetic records
 
 The regex PAN sanitizer recognises Visa (incl. 19-digit), Mastercard (incl. 2-series), Amex, Discover, JCB, Diners and Maestro, and masks any other Luhn-valid 12–19 digit number. On 30,000 synthetic records (3 seeds) it leaves **0 card numbers unmasked** and alters **0 non-card fields**, at about **110,000 records/s** on a single CPU core.
 
+## LLM Performance (RTX 4060 Laptop, 8 GB)
+
+The sanitizer agent was the bottleneck: every record is a Mistral-7B call, run one at a time. Benchmarked on 50 synthetic records with `benchmarks/bench_llm.py`.
+
+![LLM benchmark](benchmarks/results/llm_benchmark.png)
+
+| Run | Records/min | Speedup | Latency p50 / p95 | Output tokens | Valid JSON | VRAM |
+|---|---|---|---|---|---|---|
+| Baseline (original prompt, sequential) | 9.5 | 1.0× | 5.5 s / 9.9 s | 320 | 98% | 4.6 GB |
+| Structured output, sequential | 13.8 | 1.5× | 4.4 s / 4.7 s | 220 | 100% | 4.6 GB |
+| Original prompt, 4 parallel | 32.2 | 3.4× | 7.0 s / 9.5 s | 286 | 100% | 5.4 GB |
+| **Structured output, 4 parallel** | **41.2** | **4.4×** | 5.5 s / 6.2 s | 220 | 100% | 5.4 GB |
+
+What the numbers say:
+
+- **Decoding is the whole cost.** Time to first token is ~0.1 s; the rest is the model writing ~320 tokens at ~51 tokens/s. The default Ollama model is already 4-bit, so the lever is fewer output tokens and more of them in flight, not more quantisation.
+- **Structured output** (JSON schema + a tighter prompt) cut output by 31%, halved p95 latency and fixed the 2% of records whose JSON didn't parse.
+- **4 parallel sequences** (`OLLAMA_NUM_PARALLEL=4`) used ~0.8 GB more VRAM and lifted aggregate decode from ~52 to ~166 tokens/s.
+- **Next:** most of the remaining 220 tokens are the model rewriting the whole log. The regex sanitizer already masks cards at ~110k records/s, so the LLM only needs to return violations, and only for records the rules flag.
+
+Raw results: [`benchmarks/results/`](benchmarks/results/).
+
 ## Reporting
 
 The system produces:

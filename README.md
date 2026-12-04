@@ -58,23 +58,37 @@ The regex PAN sanitizer recognises Visa (incl. 19-digit), Mastercard (incl. 2-se
 
 ## LLM Performance (RTX 4060 Laptop, 8 GB)
 
-The sanitizer agent was the bottleneck: every record is a Mistral-7B call, run one at a time. Benchmarked on 50 synthetic records with `benchmarks/bench_llm.py`.
+The sanitizer agent was the bottleneck: every record was a Mistral-7B call that rewrote the whole log, one record at a time. Benchmarked with `benchmarks/bench_llm.py`.
 
 ![LLM benchmark](benchmarks/results/llm_benchmark.png)
 
-| Run | Records/min | Speedup | Latency p50 / p95 | Output tokens | Valid JSON | VRAM |
-|---|---|---|---|---|---|---|
-| Baseline (original prompt, sequential) | 9.5 | 1.0× | 5.5 s / 9.9 s | 320 | 98% | 4.6 GB |
-| Structured output, sequential | 13.8 | 1.5× | 4.4 s / 4.7 s | 220 | 100% | 4.6 GB |
-| Original prompt, 4 parallel | 32.2 | 3.4× | 7.0 s / 9.5 s | 286 | 100% | 5.4 GB |
-| **Structured output, 4 parallel** | **41.2** | **4.4×** | 5.5 s / 6.2 s | 220 | 100% | 5.4 GB |
+| Run | Records/min | Speedup | Latency p50 / p95 | Output tokens | Valid JSON |
+|---|---|---|---|---|---|
+| Baseline (original prompt, sequential) | 9.5 | 1.0× | 5.5 s / 9.9 s | 320 | 98% |
+| Structured output, sequential | 13.8 | 1.5× | 4.4 s / 4.7 s | 220 | 100% |
+| Original prompt, 4 parallel | 32.2 | 3.4× | 7.0 s / 9.5 s | 286 | 100% |
+| Structured output, 4 parallel | 41.2 | 4.3× | 5.5 s / 6.2 s | 220 | 100% |
+| Hybrid, sequential | 83.6 | 8.8× | 0.7 s / 1.1 s | 31 | 100% |
+| **Hybrid, 4 parallel** | **200.8** | **21×** | 1.1 s / 1.9 s | 31 | 100% |
+
+Baseline, structured and original-prompt runs used 50 records; hybrid runs used 100 seeded records. All on Mistral-7B Q4 via Ollama, ~4.6–5.4 GB VRAM.
+
+**Hybrid** means the regex sanitizer does the card masking (~0.002 s for all 100 records) and the LLM only returns the list of violations, under a JSON schema. Output drops from ~220 tokens to ~31, so each record is decode-cheap and four run in parallel.
+
+### Detection quality (CVV-in-log, 100 seeded records, 11 contain a CVV)
+
+| Run | Precision | Recall |
+|---|---|---|
+| Structured output, 4 parallel | 12% | 100% |
+| **Hybrid, 4 parallel** | **100%** | **100%** |
+
+The faster design is also the more accurate one. When the model had to rewrite the log, it flagged "CVV in log" on nearly every record. Asked only for violations, it flagged exactly the 11 that had one. Eleven positives is a small sample, so treat the precision number as indicative.
 
 What the numbers say:
 
-- **Decoding is the whole cost.** Time to first token is ~0.1 s; the rest is the model writing ~320 tokens at ~51 tokens/s. The default Ollama model is already 4-bit, so the lever is fewer output tokens and more of them in flight, not more quantisation.
-- **Structured output** (JSON schema + a tighter prompt) cut output by 31%, halved p95 latency and fixed the 2% of records whose JSON didn't parse.
-- **4 parallel sequences** (`OLLAMA_NUM_PARALLEL=4`) used ~0.8 GB more VRAM and lifted aggregate decode from ~52 to ~166 tokens/s.
-- **Next:** most of the remaining 220 tokens are the model rewriting the whole log. The regex sanitizer already masks cards at ~110k records/s, so the LLM only needs to return violations, and only for records the rules flag.
+- **Decoding is the whole cost.** Time to first token is ~0.1 s; everything else is the model writing tokens at ~50/s. The default model is already 4-bit, so the levers are fewer output tokens and more sequences in flight.
+- **Don't make the LLM do what a regex does.** Masking moved to deterministic code that runs at ~110k records/s, and the LLM kept the judgment work.
+- **Parallel sequences** (`OLLAMA_NUM_PARALLEL=4`) cost ~0.8 GB more VRAM and multiplied aggregate throughput by 2.4–3.4×.
 
 Raw results: [`benchmarks/results/`](benchmarks/results/).
 

@@ -1,0 +1,46 @@
+{
+  "config": {
+    "n": 100,
+    "concurrency": 4,
+    "structured": false,
+    "hybrid": true,
+    "python": "3.15.2",
+    "os": "Windows-11-10.0.26300-SP0"
+  },
+  "gpu_before": {
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "vram_used_mib": 8,
+    "vram_total_mib": 8188,
+    "driver": "621.14"
+  },
+  "stages": [
+    {
+      "stage": "sanitize",
+      "records": 100,
+      "total_s": 29.88,
+      "records_per_s": 3.347,
+      "latency_p50_s": 1.117,
+      "latency_p95_s": 1.886,
+      "ttft_p50_s": 0.148,
+      "decode_tok_s_mean": 34.3,
+      "output_tokens_mean": 31.3,
+      "json_ok_rate": 1.0,
+      "model": "mistral:7b-instruct",
+      "cvv_precision": 1.0,
+      "cvv_recall": 1.0,
+      "cvv_records": 11,
+      "regex_mask_total_s": 0.0018,
+      "gpu_after": {
+        "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "vram_used_mib": 5433,
+        "vram_total_mib": 8188,
+        "driver": "621.14"
+      }
+    },
+    {
+      "stage": "risk",
+      "model": "sentinel-risk-analyzer",
+      "skipped": "not installed"
+    }
+  ]
+}

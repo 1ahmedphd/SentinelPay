@@ -5,13 +5,14 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import re
 import hashlib
 import json
+from datetime import datetime, timezone
 from utils.ollama_client import OllamaClient
 
 class DataSanitizer:
     def __init__(self, mode='regex', ollama_client=None, violation_log_file='violations.log'):
         self.mode = mode
-        if self.mode == 'ollama' and not ollama_client:
-            raise ValueError("Ollama client must be provided for 'ollama' mode.")
+        if self.mode in ('ollama', 'hybrid') and not ollama_client:
+            raise ValueError(f"Ollama client must be provided for '{self.mode}' mode.")
         self.ollama_client = ollama_client
         self.violation_log_file = violation_log_file
 
@@ -80,6 +81,20 @@ class DataSanitizer:
                     self._log_violations(violations)
                 return sanitized_log
             return None
+        elif self.mode == 'hybrid':
+            # Deterministic masking first, then the LLM only reports violations.
+            log_text = transaction_log if isinstance(transaction_log, str) else json.dumps(transaction_log)
+            sanitized_log = self._sanitize_with_regex(log_text)
+            violations = self.ollama_client.detect_violations(log_text)
+            if violations:
+                # Fill the fields the compliance reporter expects; the model no longer writes them.
+                tx_id = transaction_log.get("transaction_id", "N/A") if isinstance(transaction_log, dict) else "N/A"
+                now = datetime.now(timezone.utc).isoformat()
+                for v in violations:
+                    v.setdefault("transaction_id", tx_id)
+                    v.setdefault("timestamp", now)
+                self._log_violations(violations)
+            return sanitized_log
         else: # regex mode
             return self._sanitize_with_regex(transaction_log)
 

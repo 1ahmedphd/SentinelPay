@@ -41,7 +41,7 @@ def run_pipeline(raw_transactions, output_dir='.'):
 
     # Initialize Ollama client and agents
     ollama_client = OllamaClient()
-    data_sanitizer = DataSanitizer(mode='ollama', ollama_client=ollama_client, violation_log_file=VIOLATION_LOG_FILE)
+    data_sanitizer = DataSanitizer(mode='hybrid', ollama_client=ollama_client, violation_log_file=VIOLATION_LOG_FILE)
     risk_analyzer = RiskAnalyzer(ollama_client=ollama_client)
     compliance_reporter = ComplianceReporter(
         transactions=[],  # Will be populated later

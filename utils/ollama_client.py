@@ -94,6 +94,53 @@ Example Output:
             print(f"An error occurred while communicating with Ollama: {e}")
             return None
 
+    VIOLATIONS_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "violations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "violation_type": {"type": "string"},
+                        "confidence_score": {"type": "number"},
+                    },
+                    "required": ["violation_type", "confidence_score"],
+                },
+            },
+        },
+        "required": ["violations"],
+    }
+
+    VIOLATIONS_PROMPT = (
+        "You are a PCI-DSS compliance checker. List the PCI-DSS violations in the transaction log as JSON: "
+        '{"violations": [{"violation_type": ..., "confidence_score": 0-1}]}. '
+        "Use short types such as 'Full PAN stored' or 'CVV in log'. Return an empty list if there are none. "
+        "Do not repeat the log."
+    )
+
+    def detect_violations(self, transaction_log):
+        """
+        Hybrid mode: masking is done by the regex sanitizer, so the model only lists
+        violations under a JSON schema. ~31 output tokens instead of ~220-320, which is
+        what makes it ~21x faster in benchmarks/results.
+        """
+        try:
+            response = ollama.chat(
+                model=self.sanitizer_model,
+                messages=[
+                    {"role": "system", "content": self.VIOLATIONS_PROMPT},
+                    {"role": "user", "content": f"Transaction log: {transaction_log}"},
+                ],
+                format=self.VIOLATIONS_SCHEMA,
+                options={"temperature": 0.0},
+            )
+            content = response["message"]["content"]
+            return json.loads(content).get("violations", [])
+        except Exception as e:
+            print(f"An error occurred during violation detection with Ollama: {e}")
+            return None
+
     def analyze_risk(self, transaction, transaction_history):
         """
         Sends a transaction and its history to the Ollama model for risk analysis.
